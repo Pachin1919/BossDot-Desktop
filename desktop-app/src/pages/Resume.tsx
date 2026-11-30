@@ -1,6 +1,7 @@
 /**
  * 【主模块：简历中心】导航 key = 'resume'
  * 子模块：
+ * - 多版简历整理：履历事实、岗位素材与出处核对
  * - 解析提示（resume-warn-alert：导入/解析告警，可关闭）
  * - 顶部双栏（等高对齐）：简历原文（resume-card：导入/拖拽/粘贴、保存原文、脱敏转图片）｜职业画像（可编辑草稿，AI 生成、失败回退本地规则）
  * - 底部整宽区块：AI 打招呼语提示词（工作台定制：提示词正文 + 打招呼语预览）
@@ -55,6 +56,7 @@ import { polishResumeWithAI } from '@/lib/bossclaw/resumeAI';
 import { bridgeParseResume } from '@/lib/bridgeClient';
 import type { JobMeta, ProfileDraft } from '@/lib/bossclaw/types';
 import { EmptyState } from '@/components/feedback';
+import { ResumeCirclesPanel } from '@/components/ResumeCirclesPanel';
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -443,10 +445,12 @@ export default function Resume() {
             <FileTextOutlined className="page-title-icon" />简历中心
           </h1>
           <p className="page-sub">
-            导入 PDF / DOCX / DOC / MD / TXT，本地解析提取文本（无需联网）；AI 生成可编辑的职业画像与打招呼语提示词（未配置或失败时自动回退本地规则）。
+            从多份简历核对履历事实，整理可按岗位取用的经历材料。
           </p>
         </div>
       </div>
+
+      <ResumeCirclesPanel bridgeFallback={bridgeFallback} />
 
       {warnings.length > 0 && (
         <Alert

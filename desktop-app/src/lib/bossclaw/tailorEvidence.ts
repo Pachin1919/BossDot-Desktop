@@ -10,7 +10,7 @@ export interface TailorEvidenceFinding {
 const normalize = (text: string) =>
   text.normalize('NFKC').replace(/\*\*/g, '').replace(/[‐‑–—]/g, '-').replace(/\s+/g, ' ').trim().toLowerCase();
 
-function containsFact(haystack: string, needle: string): boolean {
+export function containsFact(haystack: string, needle: string): boolean {
   if (!needle) return false;
   let at = haystack.indexOf(needle);
   while (at !== -1) {

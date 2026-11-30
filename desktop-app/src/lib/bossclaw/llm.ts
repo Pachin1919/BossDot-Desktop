@@ -828,7 +828,7 @@ export function resetLLMUsageStats(): void {
 // 不再重复计费。任何输入变化（简历/画像/岗位描述/自定义提示词/模型/温度）都会自然产生新 key。
 // 缓存只存成功结果；失败与测试连接（ping）一律不缓存。
 
-export type AICacheScope = 'profile' | 'job-analysis' | 'greetings' | 'assistant' | 'mock-interview';
+export type AICacheScope = 'profile' | 'resume-circles' | 'job-analysis' | 'greetings' | 'assistant' | 'mock-interview';
 
 export interface AICacheMeta {
   /** 缓存作用域：画像 / 岗位分析 / 打招呼语 / 求职助手（用于分类管理与清空） */
@@ -861,6 +861,7 @@ const AI_CACHE_MAX_BYTES = 2_500_000;
 
 const AI_CACHE_DEFAULT_TTL: Record<AICacheScope, number> = {  // 画像 / 打招呼语：key 已含简历与画像全文哈希，内容不变结果必然有效，仅设长 TTL 防陈旧
   profile: 90 * 24 * 3600 * 1000,
+  'resume-circles': 0,
   greetings: 90 * 24 * 3600 * 1000,
   // 岗位分析：key 含岗位描述全文，描述更新自动失效；TTL 仅防「很久以前的同 jobId 缓存」被命中
   'job-analysis': 7 * 24 * 3600 * 1000,
@@ -873,6 +874,7 @@ const AI_CACHE_DEFAULT_TTL: Record<AICacheScope, number> = {  // 画像 / 打招
 /** 缓存作用域 → 中文用途标签（作为 callModel 的 purpose，用于调用日志与缓存命中统计展示） */
 const AI_SCOPE_LABELS: Record<AICacheScope, string> = {
   profile: '职业画像',
+  'resume-circles': '多版简历整理',
   greetings: '打招呼语',
   'job-analysis': '岗位分析',
   assistant: '定制简历 / 求职助手',

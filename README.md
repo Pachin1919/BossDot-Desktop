@@ -16,6 +16,19 @@ BossDot 沿用 BossClaw 的 Electron 主进程、React 和 TypeScript 界面、�
 | 模型 API Key 安全存储 | 使用 Electron `safeStorage` 在本机加密保存服务商 API Key；已有设置中的明文 Key 在成功迁移后从设置中清理。备份和导出不包含密钥，模型请求由 Electron 主进程读取密钥并代理。 | [加密存储](desktop-app/electron/modelKeys.cjs) · [旧设置迁移](desktop-app/src/lib/modelCredentials.ts) · [备份脱敏](desktop-app/electron/settingsSecrets.mjs) |
 | Windows 桌面体验 | 使用独立的应用标识、图标和本机数据目录。更新绿色主题、导航和状态提示。保留原应用的 Skills 勾选与导入功能。 | [应用标识](desktop-app/resources/app-identity.json) · [主题](desktop-app/src/index.polish.css) · [Skills](desktop-app/src/lib/bossclaw/skills.ts) |
 
+## 多版简历整理
+
+在 **简历中心 → 多版简历整理** 中添加同一人的两个或更多版本。可以一次多选 PDF、DOCX、DOC、TXT 或 Markdown，也可以分批补充。点击「整理简历」后，可查看两份带原文的草稿。
+
+| 输出 | 怎样使用 |
+| --- | --- |
+| **履历事实** | 建立履历主档草稿。每次经历一条，分别核对雇主、服务客户、时间、任职性质与职能。实质冲突逐项保留候选值和原文。 |
+| **岗位素材** | 从同一段经历拆出本人做过的事、方法和交付。每条辅助材料有编号、主档出处和逐字引文，可被多个岗位方向引用。 |
+
+可以分别复制两份 Markdown 草稿。用户核实后，将履历事实和岗位素材用于筛选、首条招呼语以及有后续的岗位定制。 [主档与辅助材料的交付标准](desktop-app/skills/resume-circles/references/deliverables.md) · [两个虚拟案例](desktop-app/skills/resume-circles/references/examples.md)
+
+导入的文件先在本机解析。点击「整理简历」时，版本编号和过滤常见联系方式后的正文会交给配置的模型或在线 Agent。
+
 ## 从源码构建
 
 使用 Windows 10 或 11 和 Node.js 24。将仓库克隆到本机，运行下列命令。
@@ -42,6 +55,7 @@ Set-Location ..
 node qa/run-electron-ui-smoke.cjs
 node qa/run-bossdot-chrome-error.cjs
 node desktop-app/scripts/tailor-artifact-regression.mjs
+npm run test:all --prefix desktop-app -- --only resume-circles
 npm run selftest --prefix mcp/bossclaw-mcp
 ```
 
