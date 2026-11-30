@@ -48,6 +48,9 @@ const SUITES = [
   // 版本更新检查：版本比较用字符串会静默判错（2.10.0 < 2.9.0），必须断言
   'update-check-regression.mjs',
   'material-path-regression.mjs',
+  'resume-circles-regression.mjs',
+  'local-evidence-regression.mjs',
+  'tailor-artifact-regression.mjs',
   'greeting-regression.mjs',
   'humanize-regression.mjs',
   'tailor-job-regression.mjs',

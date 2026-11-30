@@ -143,6 +143,7 @@ const THEME_OPTIONS: { key: ThemeMode; label: string }[] = [
 // 自定义技能可绑定的 AI 调用作用域（与 skills.ts SkillScope 一致）
 const SKILL_SCOPE_OPTIONS = [
   { label: '职业画像（profile）', value: 'profile' },
+  { label: '多版简历整理（resume-circles）', value: 'resume-circles' },
   { label: '岗位匹配评估（job-analysis）', value: 'job-analysis' },
   { label: '打招呼语（greetings）', value: 'greetings' },
   { label: '岗位定制简历（assistant）', value: 'assistant' },

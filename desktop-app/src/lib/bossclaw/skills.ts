@@ -11,7 +11,9 @@
 
 import type { AICacheScope } from './llm';
 
-export type SkillScope = AICacheScope; // 'profile' | 'job-analysis' | 'greetings' | 'assistant'
+export type SkillScope = AICacheScope;
+
+const SKILL_SCOPES: readonly string[] = ['profile', 'resume-circles', 'job-analysis', 'greetings', 'assistant', 'mock-interview'];
 
 export interface BossSkill {
   /** 技能 ID（唯一，= skills/<id> 目录名） */
@@ -33,6 +35,15 @@ export interface BossSkill {
 // ===== 内置技能注册表（IPC 不可用 / 未加载完成时的兜底，与 SKILL.md 正文一致） =====
 
 export const BOSS_SKILLS: BossSkill[] = [
+  {
+    id: 'resume-circles',
+    name: '多版简历整理',
+    description: '从多版简历建立履历主档与带出处的辅助材料，逐项核对版本差异，供按岗位取材。',
+    scope: 'resume-circles',
+    defaultEnabled: true,
+    instructions:
+      '先建履历主档，同一次任职、教育或项目只保留一条及其编号。分别记录雇主、服务客户、合作方、起止、任职性质和实际职能。日期格式、机构简称或详略一致时合并原文，实质差异保留候选和出处。再从每段经历拆出可独立核对的辅助材料，保留编号、主档条目、本人动作、有依据的方法、交付或结果及逐字原文。区分个人工作和团队成果，争议留在待核字段。岗位方向只引用材料编号。',
+  },
   {
     id: 'resume-profile',
     name: '职业画像',
@@ -143,7 +154,7 @@ export async function ensureSkillsLoaded(): Promise<void> {
             id: String(s.id || ''),
             name: String(s.name || s.id || ''),
             description: String(s.description || ''),
-            scope: (['profile', 'job-analysis', 'greetings', 'assistant', 'mock-interview'].includes(s.scope) ? s.scope : 'assistant') as SkillScope,
+            scope: (SKILL_SCOPES.includes(s.scope) ? s.scope : 'assistant') as SkillScope,
             defaultEnabled: s.id === 'jd-reading' ? false : s.defaultEnabled !== false,
             custom: Boolean(s.custom),
             body,

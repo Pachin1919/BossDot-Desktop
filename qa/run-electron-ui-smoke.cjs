@@ -370,7 +370,9 @@ async function run() {
     const skills = page.locator('.settings-section-card').filter({ hasText: 'AI 技能（Skills 层）' });
     const toggles = skills.getByRole('switch');
     await toggles.last().waitFor();
-    assert.equal(await toggles.count(), 9);
+    assert.equal(await toggles.count(), 10);
+    const resumeCircles = skills.getByRole('switch', { name: '多版简历整理' });
+    assert.equal(await resumeCircles.getAttribute('aria-checked'), 'true');
     const jdReading = skills.getByRole('switch', { name: 'JD 拆解方法（读 JD 再定制）' });
     const toggleStates = () => toggles.evaluateAll((items) => items.map((item) => item.getAttribute('aria-checked')));
     const defaults = await toggleStates();
@@ -528,7 +530,7 @@ async function run() {
   } finally {
     await restarted.close();
   }
-  console.log(JSON.stringify({ brand: 'BossDot', ...agentResult, nativeWindowDrag: true, onlineProfileUiAndMcp: true, webviewZoomAndPersistence: true, themeAndNarrowWindow: true, skills: 9, independentJdToggle: true, skillPersistsAfterRestart: true, bridgePort: identity.bridgePort, draftCalls, reviewCalls, sqliteWritten: true, docx: true, pdf: true, invalidSourceBlocked: true, chromeErrorBlocked: true, files: output }));
+  console.log(JSON.stringify({ brand: 'BossDot', ...agentResult, nativeWindowDrag: true, onlineProfileUiAndMcp: true, webviewZoomAndPersistence: true, themeAndNarrowWindow: true, skills: 10, independentJdToggle: true, skillPersistsAfterRestart: true, bridgePort: identity.bridgePort, draftCalls, reviewCalls, sqliteWritten: true, docx: true, pdf: true, invalidSourceBlocked: true, chromeErrorBlocked: true, files: output }));
 }
 
 run().catch((error) => { console.error(error); process.exitCode = 1; }).finally(() => model.close());
