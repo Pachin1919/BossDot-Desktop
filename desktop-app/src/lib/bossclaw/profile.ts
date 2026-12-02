@@ -8,6 +8,7 @@ import {
   buildSearchKeywords,
   extractDegree,
   extractLocations,
+  extractEmploymentTypes,
   isStudentResume,
   normalizeStringList,
   lineMatches,
@@ -130,6 +131,30 @@ export function validateCompactGeneratedProfile(profile: any): any {
   return normalized;
 }
 
+// Structured resumes should be read by section: a campus project mentioning a college
+// is not an education record, and a dated company heading is still work experience.
+function sectionFacts(text: string, target: RegExp, limit: number): string[] {
+  const results: string[] = [];
+  let active = false;
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!line) continue;
+    const markdownSection = /^#{1,2}\s+(.+)$/.exec(line);
+    if (markdownSection) {
+      active = target.test(markdownSection[1]);
+      continue;
+    }
+    if (isHeadingLine(line)) {
+      active = target.test(line);
+      continue;
+    }
+    if (!active) continue;
+    const fact = line.replace(/^#{3,6}\s*/, '').replace(/^[-*]\s+/, '').trim();
+    if (fact.length >= 4 && fact.length <= 180) results.push(fact);
+  }
+  return uniq(results).slice(0, limit);
+}
+
 export function buildLocalProfile(resumeText: string, reason = '', failureKind = ''): Profile {
   const text = cleanResumeText(resumeText);
   if (text.length < 30) throw new Error('简历内容太少，暂时无法生成职业画像');
@@ -138,7 +163,8 @@ export function buildLocalProfile(resumeText: string, reason = '', failureKind =
   const searchKeywords = buildSearchKeywords(primaryDirections, skills);
   // 剔除纯小标题行（如「教育经历」「荣誉证书」本身），避免被当作简历事实引用
   const notHeading = (items: string[]) => items.filter((item) => !isHeadingLine(item));
-  const education = notHeading(lineMatches(text, /大学|学院|本科|硕士|博士|教育经历|专业/i, 8));
+  const sectionEducation = sectionFacts(text, /教育|学历|education/i, 8);
+  const education = sectionEducation.length ? sectionEducation : notHeading(lineMatches(text, /大学|学院|本科|硕士|博士|\b(?:university|college|master|bachelor|M\.?A\.?|MSc)\b/i, 8));
   // 学历优先只看教育经历行：extractDegree 的口径是「全文学历词取最高档」，简历正文里出现
   // 「协助博士生调研」「本科及以上优先」这类**非本人学历**表述时会把学历判高，而 hardConstraints.degree
   // 正是下游「学历不足」硬约束的判定依据（判高 → 该硬设置永久失效，判低 → 符合条件的岗位被误拦）。
@@ -146,17 +172,19 @@ export function buildLocalProfile(resumeText: string, reason = '', failureKind =
   const eduDegree = extractDegree(education.join(' '));
   const degree = eduDegree !== '不限' ? eduDegree : extractDegree(text);
   const locations = extractLocations(text);
-  const internship = isStudentResume(text);
-  const employmentTypes = internship ? ['实习', '校招'] : ['全职'];
-  const experience = internship ? '在校/应届' : '按岗位要求匹配';
+  const student = isStudentResume(text);
+  const employmentTypes = extractEmploymentTypes(text);
+  const experience = student ? '在校/应届' : '';
   const topSkills = skills.slice(0, 7);
   const summaryParts: string[] = [];
-  if (degree !== '不限') summaryParts.push(`${degree}${internship ? '在读或应届' : '背景'}`);
+  if (degree !== '不限') summaryParts.push(`${degree}${student ? '在读或应届' : '背景'}`);
   if (topSkills.length) summaryParts.push(`具备 ${topSkills.join('、')} 等技能或项目经验`);
   summaryParts.push(`主要关注 ${primaryDirections.join('、')} 方向`);
 
-  const experiences = notHeading(lineMatches(text, /实习|工作经历|公司|负责|任职|助理|工程师/i, 8));
-  const projects = notHeading(lineMatches(text, /项目|系统|平台|工作台|GitHub|开发|实现|搭建|设计/i, 10));
+  const sectionExperiences = sectionFacts(text, /工作经历|工作经验|职业经历|work experience/i, 12);
+  const experiences = sectionExperiences.length ? sectionExperiences : notHeading(lineMatches(text, /实习|工作经历|公司|负责|任职|助理|工程师/i, 8));
+  const sectionProjects = sectionFacts(text, /项目经历|项目经验|^项目$|projects?/i, 10);
+  const projects = sectionProjects.length ? sectionProjects : notHeading(lineMatches(text, /项目|系统|平台|工作台|GitHub|开发|实现|搭建|设计/i, 10));
   const certificates = notHeading(
     lineMatches(
       text,
@@ -189,8 +217,8 @@ export function buildLocalProfile(resumeText: string, reason = '', failureKind =
 // 主方向融合：本地规则为骨架（技能栈权重判定，通常准确），AI 结果只做排序调整与补充，防止 AI 误判。
 // - AI 与本地有交集：以本地对象为骨架（保留本地置信度与显式求职意向名），按 AI 顺序排列，补回本地独有方向；
 // - AI 与本地无交集（整体跑偏，视为不可信）：完全以本地为准，不吸收 AI 方向。
-// - AI 补充的方向按求职阶段归一化岗位名：在校生→"XX实习生"，社会求职者→正式岗位名。
-function mergeDirections(aiValue: any, localDirections: PrimaryDirection[], student: boolean): PrimaryDirection[] {
+// - AI 补充的方向仅在明确求职实习时使用实习岗位名。
+function mergeDirections(aiValue: any, localDirections: PrimaryDirection[], internshipIntent: boolean): PrimaryDirection[] {
   const localKeys = localDirections.map((item) => normalizeDirectionKey(item.name));
   const aiDirs = normalizeDirections(aiValue, localDirections);
   const aiKeys = aiDirs.map((item) => normalizeDirectionKey(item.name));
@@ -200,7 +228,7 @@ function mergeDirections(aiValue: any, localDirections: PrimaryDirection[], stud
   const stageName = (name: string): string => {
     const rule = findDirectionRule(name);
     if (!rule) return name;
-    return student ? rule.internName : rule.name;
+    return internshipIntent ? rule.internName : rule.name;
   };
   const kept: PrimaryDirection[] = [];
   for (const aiDir of aiDirs) {
@@ -252,6 +280,9 @@ function resolveDegree(localDegree: string, aiDegree: any): string {
 // 经验：AI 给出可核实的年限或求职阶段时采用，否则用本地（避免 AI 凭空推断年限）
 function resolveExperience(localExperience: string, aiExperience: any): string {
   const aiValue = String(aiExperience || '').trim();
+  // An AI inference based on an old internship must not become a current-stage
+  // hard constraint without corroboration from the local resume.
+  if (/应届|在校|实习|在读/.test(aiValue) && !/应届|在校|在读/.test(localExperience || '')) return localExperience || '';
   if (/^\d+(?:\.\d+)?\s*年|应届|在校|实习|在读|无经验/.test(aiValue)) return aiValue;
   return localExperience || aiValue || '';
 }
@@ -262,12 +293,12 @@ export function mergeProfileWithFallback(aiProfile: any, fallbackProfile: Profil
   const fallbackFacts = fallbackProfile.facts || {};
   const hard = ai.hardConstraints && typeof ai.hardConstraints === 'object' ? ai.hardConstraints : {};
   const fallbackHard = fallbackProfile.hardConstraints || {};
-  // 在校生/应届生判定（本地规则基于教育时间与关键词确定性判断）：在校优先实习，非在校用正式岗位
-  const student = Array.isArray(fallbackHard.employmentTypes) && fallbackHard.employmentTypes.some((t) => t === '实习' || t === '校招');
+  // 当前身份与岗位类型是两个独立字段，不由一项推断另一项。
+  const student = /在校|应届|在读/.test(fallbackHard.experience || '');
 
   // 结构化字段本地锚定融合：方向/搜索词/技能/客观硬约束以本地规则为准，防止 AI 误判与编造；
   // 教育/经历/项目/摘要等语言性字段以 AI 为准（AI 抽取与润色更智能），本地兜底。
-  const primaryDirections = mergeDirections(ai.primaryDirections, fallbackProfile.primaryDirections, student);
+  const primaryDirections = mergeDirections(ai.primaryDirections, fallbackProfile.primaryDirections, Array.isArray(fallbackHard.employmentTypes) && fallbackHard.employmentTypes.includes('实习'));
   const searchKeywords = mergeSearchKeywords(ai.searchKeywords, fallbackProfile.searchKeywords, primaryDirections, fallbackFacts.skills || []);
   const skills = mergeSkills(aiFacts.skills, fallbackFacts.skills || []);
   // 细粒度能力：AI 非空优先，空则回退本地（AI 抽取更智能，本地为确定性兜底）
@@ -275,7 +306,12 @@ export function mergeProfileWithFallback(aiProfile: any, fallbackProfile: Profil
     ? normalizeStringList(aiFacts.capabilities, 30)
     : normalizeStringList(fallbackFacts.capabilities, 30);
   const locations = uniq([...fallbackHard.locations, ...normalizeStringList(hard.locations, 20)]).slice(0, 6);
-  const employmentTypes = uniq([...fallbackHard.employmentTypes, ...normalizeStringList(hard.employmentTypes, 10)]).slice(0, 4);
+  // Employment preference is a choice; past internships or an AI guess do not
+  // establish that the person now wants an internship or campus recruitment.
+  const employmentTypes = normalizeStringList(fallbackHard.employmentTypes, 4);
+  const aiSummary = String(ai.summary || '').trim();
+  const summary = !student && /在校生|应届生|(?:本科|硕士|研究生)在读|在读或应届/.test(aiSummary)
+    ? fallbackProfile.summary : aiSummary || fallbackProfile.summary;
 
   return normalizeProfile({
     ...fallbackProfile,
@@ -301,7 +337,7 @@ export function mergeProfileWithFallback(aiProfile: any, fallbackProfile: Profil
       experience: resolveExperience(fallbackHard.experience, hard.experience),
       degree: resolveDegree(fallbackHard.degree, hard.degree),
     },
-    summary: String(ai.summary || fallbackProfile.summary),
+    summary,
     generation: generation || {
       mode: 'ai-assisted',
       label: 'AI 完整画像',

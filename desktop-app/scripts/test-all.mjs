@@ -36,10 +36,12 @@ const SUITES = [
   'persist-health-regression.mjs',
   // issue #10 根治：队列迁到主进程文件（原子写 / .bak 回退 / 防抖单飞 / 迁移验真）
   'queue-store-regression.mjs',
+  'single-instance-regression.mjs',
   'activity-window-regression.mjs',
   'cooldown-regression.mjs',
   'delivery-throttle-regression.mjs',
   'score-regression.mjs',
+  'profile-batch-regression.mjs',
   'mock-interview-score-regression.mjs',
   'mock-interview-delivery-regression.mjs',
   'bank-recall-regression.mjs',
@@ -48,6 +50,8 @@ const SUITES = [
   // 版本更新检查：版本比较用字符串会静默判错（2.10.0 < 2.9.0），必须断言
   'update-check-regression.mjs',
   'material-path-regression.mjs',
+  'local-evidence-regression.mjs',
+  'tailor-artifact-regression.mjs',
   'greeting-regression.mjs',
   'humanize-regression.mjs',
   'tailor-job-regression.mjs',

@@ -25,7 +25,7 @@ async function loadGreetingModule() {
     stdin: {
       contents: [
         "export * from './src/lib/bossclaw/schoolTier.ts';",
-        "export { fallbackApplicantGreeting } from './src/lib/bossclaw/matching.ts';",
+        "export { fallbackApplicantGreeting, normalizeApplicantGreeting } from './src/lib/bossclaw/matching.ts';",
       ].join('\n'),
       resolveDir: root,
       sourcefile: 'greeting-regression-entry.ts',
@@ -53,7 +53,7 @@ function check(name, actual, expected) {
 }
 
 const { mod, cleanup } = await loadGreetingModule();
-const { resolveSchoolTier, hasSchoolMention, buildSchoolDisclosureRule, fallbackApplicantGreeting } = mod;
+const { resolveSchoolTier, hasSchoolMention, buildSchoolDisclosureRule, fallbackApplicantGreeting, normalizeApplicantGreeting } = mod;
 
 // ===== 一、院校层级判定（resolveSchoolTier）=====
 check('985：北京大学 → 允许写校名', resolveSchoolTier(['北京大学 计算机科学与技术 本科']).allowSchoolName, true);
@@ -118,6 +118,9 @@ const profileWith985 = {
   hardConstraints: { degree: '本科', employmentTypes: ['实习'], experience: '在校' },
 };
 check('985 兜底模板保留校名', /北京大学/.test(fallbackApplicantGreeting(job, profileWith985)), true);
+const natural = '您好，我关注到贵公司的前端岗位，曾参与 React 项目开发，想了解团队的具体工作内容。';
+check('自然求职者表达不因缺少固定开头而被替换', normalizeApplicantGreeting({ greeting: natural }, job, profileWithDoubleNon), natural);
+check('招聘方口吻仍回退', normalizeApplicantGreeting({ greeting: '您好，看到你的简历，我们团队欢迎进一步沟通。' }, job, profileWithDoubleNon), greetDoubleNon);
 
 cleanup();
 

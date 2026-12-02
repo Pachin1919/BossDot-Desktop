@@ -21,7 +21,7 @@ async function load() {
   const dir = mkdtempSync(join(tmpdir(), 'bossclaw-llmjson-'));
   const outfile = join(dir, 'bundle.cjs');
   await build({
-    stdin: { contents: "export { extractJsonWithMeta, extractJson } from './src/lib/bossclaw/llm.ts';", resolveDir: root, loader: 'ts' },
+    stdin: { contents: "export { extractJsonWithMeta, extractJson, callModel } from './src/lib/bossclaw/llm.ts';", resolveDir: root, loader: 'ts' },
     bundle: true, platform: 'node', format: 'cjs', outfile, logLevel: 'silent',
   });
   return { m: require(outfile), cleanup: () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} } };
@@ -77,6 +77,23 @@ const eq = (name, actual, expected) => ok(name, Object.is(actual, expected), 'ac
   threw = false;
   try { M.extractJsonWithMeta(''); } catch { threw = true; }
   ok('空文本：抛错', threw);
+}
+
+// Synthetic Responses payloads: empty output caused by max_output_tokens must be
+// reported as truncation, and the configured reasoning effort must be preserved.
+{
+  const payloads = [];
+  globalThis.window = { electron: { llmProxy: async (_url, payload) => {
+    payloads.push(payload);
+    return { ok: true, status: 200, text: JSON.stringify({ status: 'incomplete', output: [], incomplete_details: { reason: 'max_output_tokens' } }) };
+  } } };
+  const config = { provider: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-6-luna', apiKey: 'synthetic-key', thinking: { enabled: true, effort: 'max' } };
+  let code = '';
+  try { await M.callModel([{ role: 'user', content: '只返回合成测试 JSON' }], config, { maxTokens: 4000 }); } catch (error) { code = error.code; }
+  eq('空正文且达到输出上限：标记为截断', code, 'AI_TRUNCATED');
+  eq('推理强度保留用户设置', payloads[0]?.reasoning?.effort, 'max');
+  eq('截断后有界重试并增加输出预算', payloads[1]?.max_output_tokens, 8000);
+  delete globalThis.window;
 }
 
 cleanup();

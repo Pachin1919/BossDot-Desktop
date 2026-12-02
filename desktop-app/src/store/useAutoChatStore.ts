@@ -488,7 +488,7 @@ async function chatJob(item: PendingItem, run: EngineRun): Promise<ChatJobOutcom
         jobId,
         jobTitle: title,
         company,
-        msg: `环境异常 [Code ${code}]：${msg}。请先完成扫码登录。`,
+        msg: `环境异常 [Code ${code}]：${msg}。${code === 38 ? '请检查隐身引擎登录状态并按提示登录。' : '请检查平台页面和网络环境，按平台提示处理。'}`,
         errorDetail: msg,
       });
       return 'stop';
@@ -583,7 +583,7 @@ function handleWatchStopCode(
   if (isCamoufoxEnvCode(code)) {
     addChatLog({
       level: 'error', stage: 'risk', jobTitle, company,
-      msg: `环境异常 [Code ${code}]：${message}。请先完成扫码登录。`,
+      msg: `环境异常 [Code ${code}]：${message}。${code === 38 ? '请检查隐身引擎登录状态并按提示登录。' : '请检查平台页面和网络环境，按平台提示处理。'}`,
     });
     run.cancelRequested = true;
     return true;

@@ -129,6 +129,19 @@ export default function Resume() {
   const [busyMsg, setBusyMsg] = useState('');
   const [text, setText] = useState(resumeText);
   const [draft, setDraft] = useState<ProfileDraft | null>(profileDraft);
+  const draftRef = useRef(draft);
+  const lastSyncedDraftRef = useRef(profileDraft);
+  const [draftConflict, setDraftConflict] = useState(false);
+  draftRef.current = draft;
+  useEffect(() => {
+    if (profileDraft === lastSyncedDraftRef.current) return;
+    const dirty = draftRef.current !== lastSyncedDraftRef.current;
+    lastSyncedDraftRef.current = profileDraft;
+    if (draftRef.current === profileDraft) { setDraftConflict(false); return; }
+    if (dirty) { setDraftConflict(true); return; }
+    setDraft(profileDraft);
+    setDraftConflict(false);
+  }, [profileDraft]);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [method, setMethod] = useState('');
   const [previewGreeting, setPreviewGreeting] = useState('');
@@ -352,13 +365,14 @@ export default function Resume() {
     try {
       // 保存用户编辑的提示词到 store（工作台岗位分析 / 定制简历求职信共用）
       const trimmed = customPrompt.trim();
-      setGreetingPromptStore(trimmed && trimmed !== DEFAULT_ANALYZE_GREETING_INSTRUCTIONS ? trimmed : '');
+      const promptOverride = trimmed && trimmed !== DEFAULT_ANALYZE_GREETING_INSTRUCTIONS ? trimmed : undefined;
+      setGreetingPromptStore(promptOverride || '');
       const p = useDataStore.getState().profile;
       const job: JobMeta = { title: testJobTitle.trim() || '测试岗位', description: testJobDesc.trim(), company: '' };
       // 复用工作台同一分析链路（同提示词、同校验），保证预览与工作台真实生成一致；
       // 但预览只验证「提示词 → 招呼语」，测试岗位命中学历/求职类型等本地硬条件时不早退，
       // 否则恒回退本地规则、看不到提示词效果。
-      const analysis = await analyzeJob(job, p, text, config, config.model, trimmed || undefined, {
+      const analysis = await analyzeJob(job, p, text, config, config.model, promptOverride, {
         skipHardBlockShortCircuit: true,
       });
       const isLocal = analysis.scoreSource === 'local';
@@ -406,6 +420,7 @@ export default function Resume() {
   };
 
   const onSave = () => {
+    if (draftConflict) { message.warning('请先选择载入最新画像，或保留当前编辑'); return; }
     if (!draft || !profileHasCore(draft)) {
       message.warning('画像至少需要一个主方向和至少一个搜索词');
       return;
@@ -540,6 +555,15 @@ export default function Resume() {
               </Space>
             }
           >
+            {draftConflict && (
+              <Alert
+                type="warning"
+                showIcon
+                message="画像已从其他入口更新，本页保留了未保存的编辑"
+                description="选择载入最新画像会替换本页编辑；保留当前编辑后，保存将覆盖最新画像。"
+                action={<Space wrap><Button size="small" onClick={() => { setDraft(profileDraft); setDraftConflict(false); }}>载入最新画像</Button><Button size="small" onClick={() => setDraftConflict(false)}>保留当前编辑</Button></Space>}
+              />
+            )}
             {!draft ? (
               <EmptyState
                 title="尚未生成职业画像"

@@ -18,9 +18,11 @@ import { electronApi } from '@/lib/electronApi';
 import { PLATFORM_IDS, platformEnabled, type JobPlatform } from '@/lib/bossclaw/platforms';
 import { isWhitelistedUrl, whitelistHostOf } from '@/lib/bossclaw/browserWhitelist';
 import { SAFETY_LIMITS, isLockedOut, effectiveDailyCap, enabledSentCount, cooldownRemaining } from '@/lib/bossclaw/safety';
-import { analyzeJob } from '@/lib/bossclaw/matching';
+import { analyzeJob, canDraftJobGreeting, draftJobGreeting, fallbackApplicantGreeting } from '@/lib/bossclaw/matching';
+import { batchScreenJobs, selectBatchCandidates, claimBatchScreen, releaseBatchScreen, type BatchScreenProgress } from '@/lib/bossclaw/batchScreen';
+import { createBossReadPacer } from '@/lib/bossclaw/bossReadPacer';
 import { tailorForJob } from '@/lib/bossclaw/jobAssistant';
-import { buildProfile } from '@/lib/bossclaw/profile';
+import { buildProfile, profileToDraft } from '@/lib/bossclaw/profile';
 import { fetchModelCatalog, testModelConnection } from '@/lib/bossclaw/llm';
 import { mergeTargetLocationsWith, syncTargetLocationsOnStart } from '@/lib/bossclaw/targetLocationSync';
 import { buildDirectionPlan } from '@/lib/bossclaw/directions';
@@ -180,6 +182,16 @@ function snapshotState(): Record<string, unknown> {
 
 type Handler = (params: Record<string, unknown>) => Promise<ControlResult> | ControlResult;
 
+const batchScreenState: { running: boolean; cancel: boolean; progress: BatchScreenProgress | null; error: string } = {
+  running: false, cancel: false, progress: null, error: '',
+};
+const bossReadPacer = createBossReadPacer();
+function bossReadNeedsStop(value: unknown): boolean {
+  const result = value as { code?: number; data?: { code?: number } } | null;
+  const code = Number(result?.code ?? result?.data?.code ?? 0);
+  return [17, 31, 32, 35, 36, 37, 38, 1006].includes(code);
+}
+
 const handlers: Record<string, Handler> = {
   state: () => ({ applied: true, message: '实时状态快照', next: snapshotState() }),
 
@@ -329,8 +341,11 @@ const handlers: Record<string, Handler> = {
     useDataStore.getState().setResumeText(next, fileName !== undefined ? String(fileName) : undefined);
     return { applied: true, message: `已保存简历（${next.length} 字）`, previous: { length: prev.length }, next: { length: next.length } };
   },
-  dataSetProfile: ({ profile }) => {
-    useDataStore.getState().setProfile((profile ?? null) as Profile | null);
+  dataSetProfile: ({ profile, syncDraft }) => {
+    const data = useDataStore.getState();
+    const next = (profile ?? null) as Profile | null;
+    data.setProfile(next);
+    if (syncDraft === true) data.setProfileDraft(next ? profileToDraft(next, 'agent') : null);
     // 目标城市同源：画像里带进来的城市并入设置页「目标城市」（两处恒等，删除仍由用户决定）
     syncTargetLocationsOnStart();
     return { applied: true, message: profile ? '职业画像已更新' : '职业画像已清空', next: Boolean(profile) };
@@ -411,7 +426,47 @@ const handlers: Record<string, Handler> = {
     const result = await fetchModelCatalog(useSettingsStore.getState().config.model);
     return { applied: result.ok, message: result.ok ? `已获取 ${result.ids.length} 个模型 ID` : result.message, next: result };
   },
-  aiAnalyzeJob: async ({ job, pendingId, resumeText, customGreetingPrompt }) => {
+  aiBatchScreenStart: ({ ids }) => {
+    const data = useDataStore.getState();
+    const profile = data.profile;
+    const resumeText = data.resumeText;
+    if (!profile || !resumeText.trim()) return { applied: false, message: '请先准备简历和职业画像' };
+    const requested = Array.isArray(ids) ? new Set(ids.map(String)) : null;
+    const cfg = useSettingsStore.getState().config;
+    const selected = selectBatchCandidates(data.pending, cfg, requested).map((item) => item.id);
+    if (!selected.length) return { applied: false, message: '没有需要补做筛选或招呼语的岗位' };
+    if (!claimBatchScreen()) return { applied: false, message: '已有批量筛选任务正在运行' };
+    const greetingPrompt = data.greetingPrompt;
+    batchScreenState.running = true;
+    batchScreenState.cancel = false;
+    batchScreenState.error = '';
+    batchScreenState.progress = null;
+    void batchScreenJobs({
+      ids: selected,
+      concurrency: Number(cfg.analysisConcurrency) || 3,
+      getItem: (id) => useDataStore.getState().pending.find((item) => item.id === id),
+      update: (id, patch) => useDataStore.getState().updatePending(id, patch),
+      screen: (item) => analyzeJob(item.job, profile, resumeText, cfg, cfg.model, undefined, { screenOnly: true }),
+      draft: async (item, analysis) => {
+        const text = await draftJobGreeting({ job: item.job, analysis, profile, resumeText, model: cfg.model, customGreetingPrompt: greetingPrompt });
+        return { text, template: text === fallbackApplicantGreeting(item.job, profile) };
+      },
+      cancelled: () => batchScreenState.cancel || useDataStore.getState().profile !== profile || useDataStore.getState().resumeText !== resumeText,
+      onProgress: (progress) => { batchScreenState.progress = progress; },
+    }).catch((error: unknown) => {
+      batchScreenState.error = error instanceof Error ? error.message : '批量筛选失败';
+    }).finally(() => {
+      batchScreenState.running = false;
+      releaseBatchScreen();
+    });
+    return { applied: true, message: '批量筛选和起草已开始；不会确认或发送岗位', next: { selected: selected.length } };
+  },
+  aiBatchScreenStatus: () => ({ applied: true, message: batchScreenState.running ? '批量筛选进行中' : '批量筛选未运行', next: { ...batchScreenState } }),
+  aiBatchScreenStop: () => {
+    batchScreenState.cancel = true;
+    return { applied: true, message: '已请求停止；在途请求结束后不再写入', next: { running: batchScreenState.running } };
+  },
+  aiAnalyzeJob: async ({ job, pendingId, resumeText, customGreetingPrompt, screenOnly }) => {
     const cfg = useSettingsStore.getState().config;
     const data = useDataStore.getState();
     const id = typeof pendingId === 'string' ? pendingId.trim() : '';
@@ -427,17 +482,47 @@ const handlers: Record<string, Handler> = {
       resumeText !== undefined ? String(resumeText) : data.resumeText,
       cfg,
       cfg.model,
-      customGreetingPrompt !== undefined ? String(customGreetingPrompt) : undefined
+      customGreetingPrompt !== undefined ? String(customGreetingPrompt) : undefined,
+      { screenOnly: screenOnly === true },
     );
     if (item) {
       const current = useDataStore.getState().pending.find((entry) => entry.id === id);
-      if (current) data.updatePending(id, {
+      if (current?.job === item.job) data.updatePending(id, {
         analysis: out,
-        deliveryGreeting: current.deliveryGreeting || (current.status === 'pending' ? out.greeting : ''),
+        deliveryGreeting: current.deliveryGreeting || current.analysis?.greeting || (current.status === 'pending' ? out.greeting : ''),
       });
       logs.addLog('info', `岗位分析完成：${item.job.title || '队列岗位'} · ${out.scoreSource === 'local' ? '本地规则' : 'AI'}`);
     }
-    return { applied: true, message: 'AI 岗位分析完成（含决策/分数/打招呼语）', next: out };
+    return { applied: true, message: screenOnly === true ? '岗位筛选完成' : 'AI 岗位分析完成（含决策/分数/打招呼语）', next: out };
+  },
+  aiDraftGreeting: async ({ pendingId, resumeText, customGreetingPrompt }) => {
+    const id = typeof pendingId === 'string' ? pendingId.trim() : '';
+    const data = useDataStore.getState();
+    const item = id ? data.pending.find((entry) => entry.id === id) : undefined;
+    if (!item || !canDraftJobGreeting(item.analysis) || item.hrRejectedAt
+        || ['sent', 'rejected', 'ignored', 'skipped'].includes(item.status)) {
+      return { applied: false, message: '请选择已完成筛选且可进入首次沟通的队列岗位' };
+    }
+    const previousGreeting = item.deliveryGreeting?.trim() || item.analysis.greeting?.trim();
+    if (previousGreeting) {
+      return { applied: true, message: '已读取岗位已有招呼语草稿', next: { pendingId: id, greeting: previousGreeting } };
+    }
+    const greeting = await draftJobGreeting({
+      job: item.job,
+      analysis: item.analysis,
+      profile: data.profile,
+      resumeText: typeof resumeText === 'string' ? resumeText : data.resumeText,
+      model: useSettingsStore.getState().config.model,
+      customGreetingPrompt: typeof customGreetingPrompt === 'string' ? customGreetingPrompt : data.greetingPrompt,
+    });
+    const current = useDataStore.getState().pending.find((entry) => entry.id === id);
+    if (!current || current.job !== item.job || current.analysis !== item.analysis || current.status !== item.status) {
+      return { applied: false, message: '岗位或筛选结果已变更，请按当前阶段重试' };
+    }
+    if (!greeting) return { applied: false, message: '请先核对简历并生成职业画像' };
+    const saved = current.deliveryGreeting?.trim() ? current.deliveryGreeting : greeting;
+    if (saved !== current.deliveryGreeting) data.updatePending(id, { deliveryGreeting: saved });
+    return { applied: true, message: '已生成招呼语草稿', next: { pendingId: id, greeting: saved } };
   },
   aiTailorResume: async ({ job, greetingInstructions }) => {
     if (!job || typeof job !== 'object') return { applied: false, message: '缺少岗位对象 job' };
@@ -515,7 +600,9 @@ const handlers: Record<string, Handler> = {
         updatedAt: now,
       });
     }
-    const out = await b.joblist(keyword, cityCode, pageNumber, pageSize ? Number(pageSize) : undefined);
+    const out = await bossReadPacer.run(
+      () => b.joblist(keyword, cityCode, pageNumber, pageSize ? Number(pageSize) : undefined), bossReadNeedsStop,
+    ).catch((error: unknown) => ({ error: error instanceof Error ? error.message : 'BOSS 读取失败' }));
     const result = out as { error?: string; code?: number; data?: { message?: string; zpData?: { jobList?: unknown[] } }; riskCodeMessage?: string };
     const error = result.error || (result.code && (result.data?.message || result.riskCodeMessage || `平台返回 ${result.code}`)) || '';
     const count = result.data?.zpData?.jobList?.length ?? 0;
@@ -571,8 +658,11 @@ const handlers: Record<string, Handler> = {
     const jid = String(encryptJobId ?? '');
     if (!b) return { applied: false, message: '浏览器控制不可用（需 webview 引擎运行）' };
     if (!jid) return { applied: false, message: '缺少岗位 encryptJobId' };
-    const out = await b.jobCard(jid);
-    const err = (out as { error?: string })?.error;
+    const out = await bossReadPacer.run(() => b.jobCard(jid), bossReadNeedsStop)
+      .catch((error: unknown) => ({ error: error instanceof Error ? error.message : 'BOSS 读取失败' }));
+    const result = out as { error?: string; code?: number; data?: { code?: number; message?: string }; riskCodeMessage?: string };
+    const code = Number(result.code ?? result.data?.code ?? 0);
+    const err = result.error || (code ? result.data?.message || result.riskCodeMessage || `平台返回 ${code}` : '');
     return { applied: !err, message: err ? `岗位详情获取失败：${err}` : '岗位详情（BOSS 官方 API，只读）', next: out };
   },
   browserDomDump: ({ tabId }) => {
@@ -826,6 +916,7 @@ const handlers: Record<string, Handler> = {
     const sectionsOut: Record<string, unknown> = {};
     if (want('resume')) sectionsOut.resume = { present: !!data.resumeText, chars: data.resumeText.length, fileName: data.resumeFileName, text: data.resumeText };
     if (want('profile')) sectionsOut.profile = { present: !!data.profile, value: data.profile };
+    if (want('profileDraft')) sectionsOut.profileDraft = { present: !!data.profileDraft, value: data.profileDraft };
     if (want('directionPlan')) sectionsOut.directionPlan = { present: !!data.directionPlan, value: data.directionPlan };
     if (want('greetings')) sectionsOut.greetings = data.greetings || [];
     if (want('greetingPrompt')) sectionsOut.greetingPrompt = data.greetingPrompt || '';
@@ -949,6 +1040,7 @@ const handlers: Record<string, Handler> = {
     const mergedLocations = mergeTargetLocationsWith(profile.hardConstraints?.locations);
     profile.hardConstraints = { ...profile.hardConstraints, locations: mergedLocations };
     data.setProfile(profile);
+    data.setProfileDraft(profileToDraft(profile));
     return { applied: true, message: '职业画像已重建（简历中心 → 生成画像）', next: { method: profile.generation?.mode || 'local' } };
   },
 

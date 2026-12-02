@@ -24,9 +24,10 @@ export function lineMatches(text: string, pattern: RegExp, limit = 6): string[] 
 export function isHeadingLine(line: string): boolean {
   const s = String(line || '')
     .trim()
+    .replace(/^#{1,6}\s*/, '')
     .replace(/[：:\s]/g, '')
     .replace(/^\d{1,2}[.、)）]\s*/, '');
-  return /^(教育经历|教育背景|在校经历|在校|学(?:习|生)经历|培训经历|实(?:习)?经历|工作经历|项目经历|项目经验|相关技能|技能特长|专业技能|技能|荣誉证书|荣誉奖项|获奖经历|获奖|证书荣誉|证书|自我评价|个人评价|评价|基本信息|基础信息|个人信息|个人资料|实践经历|校园经历|社会实践|科研成果|学术成果|输出|总结)$/.test(s);
+  return /^(教育|教育经历|教育背景|在校经历|在校|学(?:习|生)经历|培训经历|实(?:习)?经历|工作经历|工作经验|项目|项目经历|项目经验|相关技能|技能特长|专业技能|技能|荣誉证书|荣誉奖项|获奖经历|获奖|证书荣誉|证书|自我评价|个人评价|评价|基本信息|基础信息|个人信息|个人资料|实践经历|校园经历|社会实践|科研成果|学术成果|输出|总结)$/.test(s);
 }
 
 export function extractSkills(text: string): string[] {
@@ -78,6 +79,14 @@ export function extractSkills(text: string): string[] {
     ['AI Agent', /\bagent\b|智能体/i],
     ['OCR', /\bocr\b|文字识别/i],
     ['数据可视化', /数据可视化|可视化看板/i],
+    ['海外市场', /海外市场|国际市场/i],
+    ['内容运营', /内容运营|内容策划/i],
+    ['社交媒体运营', /社媒运营|社交媒体运营/i],
+    ['竞品分析', /竞品分析|竞品研究|竞品资料/i],
+    ['市场研究', /市场研究|市场调研/i],
+    ['行业研究', /行业研究|行业调研/i],
+    ['英文文案', /英文文案|英语文案/i],
+    ['需求分析', /需求分析|需求梳理/i],
   ];
   return catalog.filter(([, pattern]) => pattern.test(source)).map(([name]) => name).slice(0, 40);
 }
@@ -85,7 +94,7 @@ export function extractSkills(text: string): string[] {
 export function extractDegree(text: string): string {
   const source = cleanResumeText(text);
   if (/博士|ph\.?d/i.test(source)) return '博士';
-  if (/硕士|研究生|master/i.test(source)) return '硕士';
+  if (/硕士|研究生|master|\bM\.?\s?(?:A|Sc|Phil|Res|BA)\.?\b/i.test(source)) return '硕士';
   if (/本科|学士|bachelor/i.test(source)) return '本科';
   if (/大专|专科|associate/i.test(source)) return '大专';
   return '不限';
@@ -104,7 +113,7 @@ export function extractLocations(text: string): string[] {
 export function extractExplicitDirections(text: string): string[] {
   const source = cleanResumeText(text);
   const matches: string[] = [];
-  const pattern = /(?:求职意向|求职方向|目标岗位|意向岗位|应聘岗位|期望职位)\s*[:：]?\s*([^\n]{2,100})/gi;
+  const pattern = /(?:求职意向|求职方向|目标岗位|意向岗位|应聘岗位|期望职位)[ \t]*[:：]?[ \t]*(?:\n[ \t]*)?([^\n。；;]{2,100})/gi;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(source)) && matches.length < 3) {
     matches.push(
@@ -117,15 +126,31 @@ export function extractExplicitDirections(text: string): string[] {
   return uniq(matches).slice(0, 3);
 }
 
-// 判断是否「在校学生/应届/实习」简历：显式关键词，或教育时间区间结束年份在未来（如 2023.9-2027.6）
+export function extractEmploymentTypes(text: string): string[] {
+  const source = cleanResumeText(text);
+  const intent = /(?:求职意向|求职方向|目标岗位|意向岗位|应聘岗位|期望职位)[ \t]*[:：]?[ \t]*(?:\n[ \t]*)?([^\n。；;]{1,100})/i.exec(source)?.[1] || '';
+  const types: string[] = [];
+  if (/实习/.test(intent)) types.push('实习');
+  if (/校招/.test(intent)) types.push('校招');
+  if (/全职/.test(intent)) types.push('全职');
+  return types;
+}
+
+// 只依据明确的当前身份、求职意向或教育时间判断，历史实习不是在校证据。
 export function isStudentResume(text: string): boolean {
   const source = cleanResumeText(text);
-  if (/实习|在校|应届|校招|在读|应届生/i.test(source)) return true;
   const currentYear = new Date().getFullYear();
-  const years = [...source.matchAll(/20\d{2}/g)].map((item) => Number(item[0]));
-  if (years.some((year) => year > currentYear)) return true;
-  const graduation = source.match(/(20\d{2})\s*(?:届|年\s*毕业|年\s*应届|年\s*6月)/);
+  if (/(?:目前|当前|现为|身份[：:]?)\s*[^\n]{0,12}(?:在读|在校|应届|应届生)/i.test(source)) return true;
+  const graduation = source.match(/(20\d{2})\s*(?:届|年\s*毕业|年\s*应届)/);
   if (graduation && Number(graduation[1]) >= currentYear) return true;
+  let inEducation = false;
+  for (const line of source.split('\n')) {
+    if (/^#{1,2}\s*/.test(line)) inEducation = /教育|学历|education/i.test(line);
+    const isEducation = inEducation || /大学|学院|硕士|本科|研究生|\b(?:university|college|master|bachelor|M\.?A\.?|MSc)\b/i.test(line);
+    if (!isEducation) continue;
+    const range = line.match(/20\d{2}(?:[.\-/年]\s*\d{1,2})?\s*[—–~至-]+\s*(20\d{2})/);
+    if (range && Number(range[1]) > currentYear) return true;
+  }
   return false;
 }
 
@@ -171,15 +196,11 @@ function countKeywordHits(source: string, skills: string[], rule: any): number {
 
 export function inferDirections(text: string, skills: string[]): string[] {
   const source = cleanResumeText(text);
-  const student = isStudentResume(source);
+  const internshipIntent = extractEmploymentTypes(source).includes('实习');
   const explicit = extractExplicitDirections(source);
   if (explicit.length) {
-    // 在校生/应届生优先实习：显式求职意向也映射为实习岗位名（如"全栈开发工程师"→"全栈开发实习生"）
-    return explicit.map((name) => {
-      if (!student) return name;
-      const rule = findDirectionRule(name);
-      return rule ? rule.internName : name;
-    });
+    // Preserve the user's explicit role names, regardless of education status.
+    return explicit;
   }
   const has = (name: string) => skills.includes(name);
   const count = (...names: string[]) => names.filter(has).length;
@@ -211,7 +232,7 @@ export function inferDirections(text: string, skills: string[]): string[] {
   const scored: { name: string; score: number }[] = [];
   const techName = (key: 'fullstack' | 'ai' | 'backend' | 'frontend' | 'data-viz') => {
     const rule = DIRECTION_RULES.find((item) => item.key === key)!;
-    return student ? rule.internName : rule.name;
+    return internshipIntent ? rule.internName : rule.name;
   };
   if (fullstack) scored.push({ name: techName('fullstack'), score: 100 });
   if (ai) scored.push({ name: techName('ai'), score: 90 });
@@ -228,7 +249,7 @@ export function inferDirections(text: string, skills: string[]): string[] {
     const hits = matchCount(source, rule.test);
     if (hits <= 0) continue;
     const keywordHits = countKeywordHits(source, skills, rule);
-    scored.push({ name: student ? rule.internName : rule.name, score: 30 + Math.min(hits, 6) * 8 + Math.min(keywordHits, 5) * 4 });
+    scored.push({ name: internshipIntent ? rule.internName : rule.name, score: 30 + Math.min(hits, 6) * 8 + Math.min(keywordHits, 5) * 4 });
   }
 
   // 按分数降序，去重后取前 3
@@ -248,7 +269,7 @@ export function inferDirections(text: string, skills: string[]): string[] {
     if (filtered.some((kept) => normalizeDirectionKey(kept).includes(key))) continue;
     filtered.push(name);
   }
-  if (!filtered.length) filtered.push(student ? '软件开发实习生' : '软件开发工程师');
+  if (!filtered.length) filtered.push(internshipIntent ? '软件开发实习生' : '软件开发工程师');
   return filtered.slice(0, 3);
 }
 
