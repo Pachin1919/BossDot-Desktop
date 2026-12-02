@@ -583,6 +583,8 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
       if (second.content) {
         content = second.content;
         finishReason = second.finishReason;
+      } else if (!content) {
+        finishReason = second.finishReason || finishReason;
       }
     } catch (error) {
       // 重试本身失败：首次已有内容则沿用首次结果，否则抛出（保留 AI_EMPTY 语义供上层判断可重试性）
@@ -592,6 +594,7 @@ export async function callModel(messages: ChatMessage[], config: AppConfig['mode
     }
   }
 
+  if (!content && finishReason === 'length') throw new AIError('AI_TRUNCATED', 'AI 达到输出上限，未返回正文', { finishReason });
   if (!content) throw new AIError('AI_EMPTY', 'AI 返回为空');
   if (!jsonMode) {
     if (finishReason === 'length') {

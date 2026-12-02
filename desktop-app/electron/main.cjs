@@ -12,6 +12,7 @@ const { pathToFileURL } = require('node:url');
 const { spawn, execFile } = require('node:child_process');
 const modelKeys = require('./modelKeys.cjs');
 const { sanitizeBackupSettings } = require('./settingsSecrets.mjs');
+const { acquireGlobalInstance, acquireLegacyLocks } = require('./singleInstance.cjs');
 // 本地控制桥（供外部 agent / MCP 操作运行中的应用；默认关闭，见 control-bridge.cjs 的开启条件）
 const { startControlBridge, resolveEnablement } = require('./control-bridge.cjs');
 // 内置浏览器「主世界」反检测补丁 + 指纹自检（补丁本体与探针同一模块，见文件头说明）
@@ -3123,80 +3124,70 @@ function resolveBridgeToken() {
 }
 safeHandle('jc:bridge-token', () => resolveBridgeToken());
 
-// 说明：不启用 app.requestSingleInstanceLock()——该 API 在部分受限/沙箱环境下
-// 无其他实例时也会返回 false 导致主进程直接退出（实测 WorkBuddy 沙箱复现）。
-// 进程去重由启动脚本 start-bossclaw.cmd 在启动前统一清理旧进程完成。
-
-// ===== 单实例守卫（issue #10）=====
-// 启动脚本的去重只在「经由脚本启动」时生效；安装版被双击两次（或从快捷方式+安装目录各开一个）时
-// 会有两个实例读同一份 localStorage，各自持有内存副本——任何一方写入都会把对方的进度覆盖回
-// **自己的启动快照**，表现就是「重启后队列/基础条件退回前一天」。
-// 这里用「userData 下的心跳锁文件」兜底，而不用 requestSingleInstanceLock（原因见上）：
-//   写 <userData>/.bossclaw-instance.lock（内容=pid），存活实例每 20s 触碰一次 mtime；
-//   启动时若锁文件存在、mtime 在 120s 内、且记录的 pid 仍存活 → 判定已有实例，提示后退出。
-// 三重条件（存在 + 心跳新鲜 + pid 存活）保证崩溃残留的锁最迟 2 分钟后自动失效，不会永久挡住启动。
-const INSTANCE_LOCK_FILE = path.join(app.getPath('userData'), '.bossclaw-instance.lock');
-const INSTANCE_HEARTBEAT_MS = 20_000;
-const INSTANCE_STALE_MS = 120_000;
+// Windows: one kernel-backed pipe per user and product, including copies with
+// different userData paths. Legacy markers remain for older installed builds.
+let globalInstanceGuard = null;
+let legacyInstanceGuard = null;
 let instanceLockTimer = null;
-/** 锁是否由本进程持有：被第二个实例挡下时**绝不能**删掉对方的锁文件 */
-let instanceLockOwned = false;
+let pendingInstanceActivation = false;
 
-/** pid 是否仍存活（EPERM 表示存在但无权限，同样算存活） */
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e && e.code === 'EPERM';
-  }
-}
-
-function acquireInstanceLock() {
-  try {
-    if (fs.existsSync(INSTANCE_LOCK_FILE)) {
-      const age = Date.now() - fs.statSync(INSTANCE_LOCK_FILE).mtimeMs;
-      let pid = 0;
-      try { pid = parseInt(fs.readFileSync(INSTANCE_LOCK_FILE, 'utf8').trim(), 10); } catch { pid = 0; }
-      if (age < INSTANCE_STALE_MS && isProcessAlive(pid)) return { ok: false, pid, age };
-      dlog('warn', 'stale instance lock taken over', { pid, ageMs: age });
-    }
-  } catch (e) { dlog('warn', 'inspect instance lock failed', { message: e?.message }); }
-  try {
-    fs.writeFileSync(INSTANCE_LOCK_FILE, String(process.pid));
-    instanceLockOwned = true;
-  } catch (e) { dlog('warn', 'write instance lock failed', { message: e?.message }); }
-  instanceLockTimer = setInterval(() => {
-    try { const now = new Date(); fs.utimesSync(INSTANCE_LOCK_FILE, now, now); } catch {}
-  }, INSTANCE_HEARTBEAT_MS);
-  if (instanceLockTimer.unref) instanceLockTimer.unref();
-  return { ok: true };
+function activateExistingWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) { pendingInstanceActivation = true; return; }
+  showMainWindow();
 }
 
 function releaseInstanceLock() {
   if (instanceLockTimer) { clearInterval(instanceLockTimer); instanceLockTimer = null; }
-  if (!instanceLockOwned) return; // 锁不属于本进程（被挡下的第二个实例）→ 不动别人的文件
-  instanceLockOwned = false;
-  try { fs.unlinkSync(INSTANCE_LOCK_FILE); } catch {}
+  legacyInstanceGuard?.release();
+  legacyInstanceGuard = null;
+  globalInstanceGuard?.release();
+  globalInstanceGuard = null;
 }
 
 app.whenReady().then(async () => {
   // 单实例守卫：必须在任何窗口/服务创建之前（否则两个实例都会先写一遍数据）
-  const lock = acquireInstanceLock();
+  if (process.platform === 'win32') {
+    try {
+      globalInstanceGuard = await acquireGlobalInstance({ appData: app.getPath('appData'), appId, onActivate: activateExistingWindow });
+    } catch (error) {
+      globalInstanceGuard = { ok: false, reason: 'unavailable', error: error?.code || 'UNKNOWN' };
+    }
+    if (!globalInstanceGuard.ok) {
+      const result = globalInstanceGuard;
+      globalInstanceGuard = null;
+      if (!result.activated) {
+        try { dialog.showErrorBox(APP_NAME, result.reason === 'already-running'
+          ? 'BossDot 已在运行，请切回现有窗口或从系统托盘打开。'
+          : '无法确认 BossDot 是否已运行，为保护本地数据，本次启动已停止。'); } catch {}
+      }
+      app.quit();
+      return;
+    }
+  } else {
+    if (!app.requestSingleInstanceLock()) { app.quit(); return; }
+    app.on('second-instance', activateExistingWindow);
+  }
+  const lock = acquireLegacyLocks([
+    path.join(app.getPath('appData'), productName, '.bossclaw-instance.lock'),
+    path.join(app.getPath('userData'), '.bossclaw-instance.lock'),
+  ]);
   if (!lock.ok) {
-    dlog('warn', 'second instance blocked', { pid: lock.pid });
+    dlog('warn', 'instance lock unavailable', { pid: lock.pid, reason: lock.reason, error: lock.error });
     try {
       dialog.showErrorBox(
-        `${APP_NAME} 已在运行`,
-        `检测到另一个 ${APP_NAME} 窗口（进程 ${lock.pid}）正在使用同一份本地数据。\n` +
-          '同时开两个实例会互相覆盖投递队列与进度。\n' +
-          '若窗口已收进系统托盘，请双击托盘图标唤回（或右键托盘图标 → 显示主界面）。'
+        lock.reason === 'already-running' ? `${APP_NAME} 已在运行` : `${APP_NAME} 无法启动`,
+        lock.reason === 'already-running'
+          ? `检测到另一个 ${APP_NAME} 实例${lock.pid ? `（进程 ${lock.pid}）` : ''}。请切回现有窗口或从系统托盘打开。`
+          : '无法取得本地实例锁，为保护数据，本次启动已停止。'
       );
     } catch {}
+    releaseInstanceLock();
     app.quit();
     return;
   }
+  legacyInstanceGuard = lock;
+  instanceLockTimer = setInterval(() => legacyInstanceGuard?.touch(), 20_000);
+  instanceLockTimer.unref?.();
   // 数据版本重置：v3 重建后首次启动清空旧登录态/缓存（一次性，见 resetDataForVersion）。
   // 必须 await 完成后再创建窗口——否则清理会与用户「首次启动后立即登录」的写入竞态。
   await resetDataForVersion();
@@ -3282,6 +3273,7 @@ app.whenReady().then(async () => {
   // 桥接服务改为按需启动：由用户在 OpenClaw / 设置页主动「启动/连接」后，
   // 经 jc:bridge-control(start) IPC 才 spawn；避免「未连接却显示已连接」。
   createMainWindow();
+  if (pendingInstanceActivation) { pendingInstanceActivation = false; showMainWindow(); }
   // 托盘常驻：必须在 createMainWindow 之后（close 拦截依赖 tray 已存在才 hide，
   // 创建失败时保持「关窗即退出」，不会让窗口藏起来唤不回）。
   createTray();

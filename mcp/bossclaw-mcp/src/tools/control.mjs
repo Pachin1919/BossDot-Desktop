@@ -39,6 +39,10 @@ const RENDERER_ACTIONS = [
   'scheduleToggle',
   // AI 按需生成（复用工作台定制提示词链路；未配置 API Key 时回退本地规则）
   'aiAnalyzeJob',
+  'aiDraftGreeting',
+  'aiBatchScreenStart',
+  'aiBatchScreenStatus',
+  'aiBatchScreenStop',
   'modelTestConnection',
   'modelList',
   'aiTailorResume',
@@ -189,12 +193,14 @@ export const controlTools = [
       '  - patchConfig: { patch: {...} }（仅允许修改已存在且非 model/pausedUntil/platforms 的字段）\n' +
       '  - setPlatform: { platform: "boss"|"liepin"|"zhaopin"|"job51", enabled?, dailyTarget?, priority? }\n' +
       '  - backupNow: {}｜restoreBackup: {}｜addLog: { level, msg }｜clearLogs: {}｜engineStatus: {}（只读探测两套隐身引擎）\n' +
-      '  - 业务数据：dataSetResume{text,fileName?}｜dataSetProfile{profile}｜dataSetDirectionPlan{plan}｜dataSetGreetings{items}｜' +
+      '  - 业务数据：dataSetResume{text,fileName?}｜dataSetProfile{profile,syncDraft?}（可选同步已保存的画像草稿；未保存编辑会保留并提示冲突）｜dataSetDirectionPlan{plan}｜dataSetGreetings{items}｜' +
       'dataSetGreetingPrompt{prompt}｜dataSetCommunicationInfo{info}｜dataPendingAdd{item}｜dataPendingUpdate{id,patch}｜' +
       'dataTaskRunUpdate{id,patch}｜dataAddChatLog{entry}｜scheduleAdd{entry}｜scheduleUpdate{id,patch}｜scheduleRemove{id}｜scheduleToggle{id,enabled}\n' +
       '  - 模型目录：modelList{}（读取当前接入地址可查询的模型 ID）；连通性测试：modelTestConnection{}（只发送固定探测文本）\n' +
-      '  - AI 按需生成（复用工作台定制提示词与技能；未配置 API Key 时由在线 agent 代答，较长耗时）：aiAnalyzeJob{job?,pendingId?,resumeText?,customGreetingPrompt?}（传队列 pendingId 会将结果写回岗位）｜' +
-      'aiTailorResume{job,greetingInstructions?}\n' +
+      '  - 求职工作链先筛选：aiAnalyzeJob{job?,pendingId?,resumeText?,customGreetingPrompt?,screenOnly?}（screenOnly:true 只筛选，传 pendingId 写回结果）。' +
+      '为选中的已筛选岗位起草：aiDraftGreeting{pendingId,resumeText?,customGreetingPrompt?}。' +
+      '已有岗位批量筛选和起草：aiBatchScreenStart{ids?}，使用 aiBatchScreenStatus{} 查询，aiBatchScreenStop{} 停止；不确认或发送。' +
+      'aiTailorResume{job,greetingInstructions?}。未配置 API Key 时可由在线 agent 代答。\n' +
       '  - agent 代答（常规用法请走专用工具 bossclaw_agent_tasks / bossclaw_agent_submit / bossclaw_agent_cancel）：' +
       'agentTasks{waitMs?,includeMessages?,limit?}｜agentSubmit{id,content}｜agentCancel{id,reason?}\n' +
       '  - 浏览器只读探索（webview 引擎可用）：browserSearch{query,city?,page?,pageSize?,recordTask?}（recordTask:true 显示在任务进度和最近动态）｜browserOpenJob{url,tabId?}｜' +
@@ -223,7 +229,7 @@ export const controlTools = [
     ),
     handler: async (args) => {
       if (!ACTIONS.includes(args.action)) return fail(`不支持的动作：${args.action}`);
-      // AI 动作（aiAnalyzeJob/aiTailorResume）含真实 LLM 调用（或 agent 代答往返），较长耗时；
+      // AI 动作含模型调用或 Agent 代答，使用较长超时。
       // agentTasks 是长轮询，超时按 waitMs 放宽。统一给宽超时。
       const waitMs = Math.min(Math.max(Number(args.params?.waitMs) || 0, 0), 55_000);
       const timeoutMs = args.action === 'agentTasks' ? waitMs + 20_000 : /^ai/.test(args.action) ? 200_000 : 90_000;

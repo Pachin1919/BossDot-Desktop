@@ -179,6 +179,10 @@ export function resolveQueueMinScore(config?: { minQueueScore?: number } | null)
   return Math.min(100, Math.round(raw));
 }
 
+export function canDraftJobGreeting(analysis?: JobAnalysis): analysis is JobAnalysis {
+  return Boolean((analysis?.decision === 'recommend' || analysis?.decision === 'cautious') && !analysis.hardBlocks?.length);
+}
+
 // 岗位视图净化：只把匹配分析真正需要的字段交给 AI。
 // 剥离 hrActive / cardText / chatUrl 等字段——招聘方在线状态只用于展示与用户设置的活跃度过滤，
 // 绝不能成为 AI 的推荐理由；cardText 整页文本里的「在线/刚刚活跃」字样同样会误导 AI。
@@ -287,7 +291,8 @@ export function normalizeApplicantGreeting(result: any, job: JobMeta, profile: P
   // 求职者口吻校验放宽：覆盖"我想应聘/我希望应聘/我对...岗位...感兴趣/想进一步了解/
   // 希望进一步沟通/希望和您聊聊/对该岗位感兴趣/我对...感兴趣/期望加入/可到岗/可实习"
   // 等常见自然表达。LLM 不一定严格遵守 prompt 的"以"我想应聘"开头"，只要不是招聘方口吻即可放行。
-  const applicantVoice = /我想应聘|我希望应聘|我对.{0,30}(岗位|职位|这份|这个|该).{0,15}(感兴趣|有兴趣)|我对.{0,30}(感兴趣|有兴趣)|想进一步了解|希望进一步沟通|希望和您(聊聊|沟通|交流)|希望加入|对该.{0,10}感兴趣|期望加入|期待加入|期望.{0,5}加入.{0,8}贵公司|我.{0,5}(适合|符合|胜任)|可实习|可到岗|面试.{0,5}到岗|期待.{0,5}(回复|联系|沟通)/.test(raw);
+  const applicantVoice = /我想应聘|我希望应聘|我对.{0,30}(岗位|职位|这份|这个|该).{0,15}(感兴趣|有兴趣)|我对.{0,30}(感兴趣|有兴趣)|想进一步了解|希望进一步沟通|希望和您(聊聊|沟通|交流)|希望加入|对该.{0,10}感兴趣|期望加入|期待加入|期望.{0,5}加入.{0,8}贵公司|我.{0,5}(适合|符合|胜任)|可实习|可到岗|面试.{0,5}到岗|期待.{0,5}(回复|联系|沟通)/.test(raw)
+    || /(?:我|本人).{0,120}(?:岗位|职位|贵司|贵公司|应聘)|(?:岗位|职位|贵司|贵公司|应聘).{0,120}(?:我|本人)/.test(raw);
   if (!raw || reversed || !applicantVoice) return fallbackApplicantGreeting(job, profile);
   // 校名披露兜底（见 schoolTier.ts）：本地核验简历院校不属于 985/211 时，AI 仍写出院校名称
   // （含编造出的校名）即视为违规 → 回退本地模板，绝不把「双非校名」或幻觉校名外泄给 HR。
@@ -310,7 +315,7 @@ export function normalizeApplicantGreeting(result: any, job: JobMeta, profile: P
  */
 export async function settleGreetingLength(
   current: string,
-  opts: { job: JobMeta; profile: Profile | null; resumeText: string; model: AppConfig['model']; greetingInstruction: string }
+  opts: { job: JobMeta; profile: Profile | null; resumeText: string; model: AppConfig['model']; greetingInstruction: string; matchedEvidence?: string[] }
 ): Promise<string> {
   const text = String(current || '');
   if (isGreetingLengthOk(text.length)) return text;
@@ -337,13 +342,14 @@ export async function settleGreetingLength(
   return clampGreetingText(best, GREETING_MAX_CHARS);
 }
 
-/** 独立生成一次打招呼语（不缓存，保证每次重试产出新内容），用于长度修正重试。 */
+/** 独立生成一次打招呼语，也用于长度修正。 */
 async function generateGreetingOnce(opts: {
   job: JobMeta;
   profile: Profile | null;
   resumeText: string;
   model: AppConfig['model'];
   greetingInstruction: string;
+  matchedEvidence?: string[];
   attempt: number;
   prevLen: number;
 }): Promise<string> {
@@ -356,25 +362,54 @@ async function generateGreetingOnce(opts: {
   const schoolRule = buildSchoolDisclosureRule(
     resolveSchoolTier(normalizeStringList(opts.profile?.facts?.education, 8), opts.resumeText)
   );
-  const system = `你是求职者本人的第一人称打招呼语助手，不是招聘方。只能引用简历与职业画像中的真实事实；不得承诺薪资、到岗时间、面试时间或不存在的能力。\n\n${opts.greetingInstruction}${schoolRule}`;
+  const system = `你是求职者本人的第一人称打招呼语助手，不是招聘方。只能引用简历与职业画像中的真实事实；不得承诺薪资、到岗时间、面试时间或不存在的能力。结合岗位具体职责，选取最相关的一两项真实经历说明能做什么；避免空泛形容词、重复岗位名和千篇一律的套话。\n\n${opts.greetingInstruction}${schoolRule}`;
   // 与 analyzeJob 共用同一段上下文预算分配（口径统一，前缀缓存结构一致）
   const parts = await buildAnalyzeContextParts({
     job: opts.job,
     profile: opts.profile,
     resumeText: opts.resumeText,
     model: opts.model,
-    outputTokens: 400,
+    outputTokens: opts.model.thinking?.enabled ? 4096 : 800,
   });
-  const user = `${untrustedJobSection(parts.jobJson)}\n\n职业画像：${parts.profileJson}\n\n简历：${parts.resume}${retryNote}\n\n请直接输出打招呼语文本（单行，不要 JSON、不要引号、不要解释）：`;
+  const screening = opts.matchedEvidence?.length
+    ? `\n\n筛选匹配点（回查简历事实后选择一两项）：${JSON.stringify(opts.matchedEvidence.slice(0, 4).map((item) => item.slice(0, 100)))}`
+    : '';
+  const user = `${untrustedJobSection(parts.jobJson)}\n\n职业画像：${parts.profileJson}\n\n简历：${parts.resume}${screening}${retryNote}\n\n请直接输出打招呼语文本（单行，不要 JSON、不要引号、不要解释）：`;
   const content = await callModel(
     [
       { role: 'system', content: system },
       { role: 'user', content: user },
     ],
     opts.model,
-    { temperature: 0.7, maxTokens: 400, jsonMode: false, timeoutMs: 45000 }
+    { temperature: 0.7, maxTokens: opts.model.thinking?.enabled ? 4096 : 800, jsonMode: false, timeoutMs: 90000 }
   );
   return String(content || '').trim();
+}
+
+export async function draftJobGreeting(opts: {
+  job: JobMeta;
+  analysis: JobAnalysis;
+  profile: Profile | null;
+  resumeText: string;
+  model: AppConfig['model'];
+  customGreetingPrompt?: string;
+}): Promise<string> {
+  const { job, analysis, profile } = opts;
+  if (!profile || !canDraftJobGreeting(analysis)) return '';
+  const fallback = fallbackApplicantGreeting(job, profile);
+  await reloadSkills();
+  const baseInstruction = (await skillInstructionsFor('greetings')) || DEFAULT_ANALYZE_GREETING_INSTRUCTIONS;
+  const customInstruction = opts.customGreetingPrompt?.trim();
+  const greetingInstruction = customInstruction
+    ? `${baseInstruction}\n\n【用户补充偏好】在不违反事实和安全约束的前提下遵循：\n${customInstruction}`
+    : baseInstruction;
+  const input = { ...opts, greetingInstruction, matchedEvidence: analysis.matchedEvidence };
+  try {
+    const text = await generateGreetingOnce({ ...input, attempt: 1, prevLen: 0 });
+    return await settleGreetingLength(normalizeApplicantGreeting({ greeting: text }, job, profile), input);
+  } catch {
+    return fallback;
+  }
 }
 
 export async function analyzeJob(
@@ -385,6 +420,8 @@ export async function analyzeJob(
   model: AppConfig['model'],
   customGreetingPrompt?: string,
   opts?: {
+    /** 工作台与 Agent 工作链先筛选，再为入选岗位单独起草。 */
+    screenOnly?: boolean;
     /**
      * 简历中心的「招呼语提示词预览」专用：跳过本地硬条件短路（不拦截、不发 AI 的早退）。
      * 预览只验证提示词产出，测试岗位常命中学历/求职类型等硬条件；若照常早退会恒回退本地规则，
@@ -394,11 +431,12 @@ export async function analyzeJob(
   }
 ): Promise<JobAnalysis> {
   if (!profile) throw new Error('请先生成职业画像');
-  // 打招呼语/求职信提示词来源优先级：① skill（greetings 技能，含用户自定义技能）→ ② 简历中心输入框内容 → ③ 都不满足则回退本地规则。
+  const screenOnly = opts?.screenOnly === true;
+  // 技能和用户补充偏好同时生效，事实与安全约束始终优先。
   // 每次调用都从磁盘重读 skills/*/SKILL.md，保证技能文档改了即时生效（不改文件即无副作用）。
   await reloadSkills();
-  const greetingsSkill = await skillInstructionsFor('greetings');
-  const inputGreeting = greetingsSkill ? '' : (customGreetingPrompt || '').trim();
+  const greetingsSkill = screenOnly ? '' : await skillInstructionsFor('greetings');
+  const inputGreeting = screenOnly ? '' : (customGreetingPrompt || '').trim();
   // 系统提示词组装（skill 层优先，见 prompts.ts 分层说明）：
   //   ① buildAnalyzeSystemPrompt() —— 系统契约骨架（角色/安全/自洽/校准/schema/样例，恒在，不可被技能关闭）；
   //   ② 评分细则 —— job-analysis 作用域存在已启用技能（job-analysis / job-match / 自定义）时以其指令为准，
@@ -415,13 +453,16 @@ export async function analyzeJob(
   // ⚠️ greeting 指令必须进入**主分析** system prompt：若只拼技能而当技能停用后丢弃输入框内容，
   // 「设置里关闭 greetings 技能 → 简历中心提示词生效」这条优先级就是假的（输入框内容只在字数重写时被用到）。
   // 技能停用时按优先级②注入简历中心输入框内容；②也没有时由骨架（buildAnalyzeSystemPrompt）内的精简口径兜底。
-  const greetingRule = greetingsSkill
-    || (inputGreeting
-      ? `\n\n【AI 技能 · 打招呼语（简历中心自定义提示词）】（由软件 skills 层注入，必须遵守）\n${inputGreeting}`
-      : '');
-  const systemPrompt = buildAnalyzeSystemPrompt() + jobAnalysisRules + greetingRule + schoolRule;
+  const greetingRule = `${greetingsSkill || ''}${inputGreeting
+    ? `\n\n【用户补充偏好】在不违反事实和安全约束的前提下遵循：\n${inputGreeting}`
+    : ''}`;
+  const systemPrompt = buildAnalyzeSystemPrompt(screenOnly) + jobAnalysisRules + (screenOnly
+    ? '\n\n本轮只做岗位筛选。greeting 保持空字符串，招呼语规则在后续起草阶段使用。'
+    : greetingRule + schoolRule);
   // 打招呼语统一口径全文（供长度不达标时的独立重写再生成复用）：技能正文 > 简历中心输入框内容 > 内置默认。
-  const greetingInstruction = greetingsSkill || inputGreeting || DEFAULT_ANALYZE_GREETING_INSTRUCTIONS;
+  const greetingInstruction = `${greetingsSkill || DEFAULT_ANALYZE_GREETING_INSTRUCTIONS}${inputGreeting
+    ? `\n\n【用户补充偏好】在不违反事实和安全约束的前提下遵循：\n${inputGreeting}`
+    : ''}`;
   // 本地确定性多维匹配（deal-breaker 硬约束 + 可解释维度 + 兜底分），先于 AI 计算：
   //   - 硬约束不依赖模型判断，信息充分即拦截（学历/经验/地点/求职类型/黑名单/猎头/外部网申/面试方式）；
   //   - 维度分（技能/方向/地点/薪资/学历/经验）用于 UI 可解释展示与 AI 分校准；
@@ -450,7 +491,7 @@ export async function analyzeJob(
       gaps: fallbackGaps,
       risks: [],
       reason: hardReason,
-      greeting: fallbackApplicantGreeting(job, profile),
+      greeting: screenOnly ? '' : fallbackApplicantGreeting(job, profile),
       scoreSource: 'local' as const,
       dimensions: local.dimensions,
     } as JobAnalysis;
@@ -497,7 +538,7 @@ ${untrustedJobSection(parts.jobJson)}${localAnchorSection}`,
       { maxTokens: 3200 }, // 含 reason/greeting/五维 evidence，较默认下限放宽防截断
       { scope: 'job-analysis' }
     );
-    result.greeting = await settleGreetingLength(normalizeApplicantGreeting(result, job, profile), {
+    result.greeting = screenOnly ? '' : await settleGreetingLength(normalizeApplicantGreeting(result, job, profile), {
       job,
       profile,
       resumeText,
@@ -529,7 +570,7 @@ ${untrustedJobSection(parts.jobJson)}${localAnchorSection}`,
       reason: local.evidence.length
         ? `本地规则分析：${local.evidence.slice(0, 2).join('；')}。`
         : '本地规则分析：岗位与画像关联度较低。',
-      greeting: fallbackApplicantGreeting(job, profile),
+      greeting: screenOnly ? '' : fallbackApplicantGreeting(job, profile),
       scoreSource: 'local' as const,
       dimensions: local.dimensions,
     };

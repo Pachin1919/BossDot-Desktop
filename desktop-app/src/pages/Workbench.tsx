@@ -26,7 +26,8 @@ import PlatformChip from '@/components/PlatformChip';
 import { ChevronDown } from '@/components/ChevronDown';
 import { LogConsole } from '@/components/LogConsole';
 import { rerankPending, promoteApprovedToQueue } from '@/lib/bossclaw/priority';
-import { analyzeJob, resolveQueueMinScore } from '@/lib/bossclaw/matching';
+import { analyzeJob, draftJobGreeting, fallbackApplicantGreeting, resolveQueueMinScore } from '@/lib/bossclaw/matching';
+import { batchScreenJobs, selectBatchCandidates, claimBatchScreen, releaseBatchScreen, type BatchScreenProgress } from '@/lib/bossclaw/batchScreen';
 import { fitLevelLabel } from '@/lib/bossclaw/fitLevel';
 import { isLocationExcluded } from '@/lib/bossclaw/locationFilter';
 import { isCompanyExcluded } from '@/lib/bossclaw/companyFilter';
@@ -328,6 +329,9 @@ export default function Workbench() {
   // 并订阅计数供 UI 展示「分析中 / 排队中」；手动「加入任务」路径有 P02 单解析锁，不经过此队列。
   const analysisQueueRef = useRef<ReturnType<typeof createAnalysisQueue> | null>(null);
   const [analysisStats, setAnalysisStats] = useState<AnalysisQueueStats>({ running: 0, queued: 0 });
+  const [batchScreenProgress, setBatchScreenProgress] = useState<BatchScreenProgress | null>(null);
+  const batchScreenStop = useRef(false);
+  const batchScreenRunning = useRef(false);
   useEffect(() => {
     const cfg = useSettingsStore.getState().config;
     const q = createAnalysisQueue(Number(cfg.analysisConcurrency) || 3);
@@ -640,8 +644,9 @@ export default function Workbench() {
 
     try {
       addLog('info', `AI 正在分析岗位：${job.title || job.url}`);
-      const customGreetingPrompt = useDataStore.getState().greetingPrompt;
-      const analysis = await analyzeJob(job, profile, useDataStore.getState().resumeText, config, config.model, customGreetingPrompt || undefined);
+      const { resumeText, greetingPrompt } = useDataStore.getState();
+      const analysis = await analyzeJob(job, profile, resumeText, config, config.model, undefined, { screenOnly: true });
+      analysis.greeting = await draftJobGreeting({ job, analysis, profile, resumeText, model: config.model, customGreetingPrompt: greetingPrompt });
       const item = makePendingItem(job, analysis, analysis.greeting, runId);
       // 同链接查重+自愈：若该岗位已入队，绝不叠卡，且一律提醒「已在队列」。
       // 信息处置三原则：
@@ -728,6 +733,47 @@ export default function Workbench() {
     addLog('info', '已批准并加入「投递中」队列，将按匹配分与平台优先级投递');
     // 只在引擎已运行时续跑；同时刻可能有多个岗位被批准，runNext 内部有重入锁（runNextLock/runNextQueued）
     if (useAppStore.getState().autoAssist) requestRunNext();
+  };
+
+  const onBatchScreen = async () => {
+    if (batchScreenRunning.current) return;
+    const data = useDataStore.getState();
+    if (!data.profile || !data.resumeText.trim()) { message.warning('请先准备简历和职业画像'); return; }
+    const cfg = useSettingsStore.getState().config;
+    const ids = selectBatchCandidates(data.pending, cfg).map((item) => item.id);
+    if (!ids.length) { message.info('已启用的平台没有需要补做筛选或招呼语的岗位'); return; }
+    const selectedProfile = data.profile;
+    const resumeText = data.resumeText;
+    const greetingPrompt = data.greetingPrompt;
+    const queue = analysisQueueRef.current;
+    if (!queue) { message.warning('分析队列尚未就绪，请稍后重试'); return; }
+    if (!claimBatchScreen()) { message.info('已有批量筛选任务正在运行'); return; }
+    batchScreenStop.current = false;
+    batchScreenRunning.current = true;
+    addLog('info', `开始为 ${ids.length} 个已有岗位补做筛选和招呼语；不会改变投递状态`);
+    try {
+      const result = await batchScreenJobs({
+        ids,
+        concurrency: Number(cfg.analysisConcurrency) || 3,
+        getItem: (id) => useDataStore.getState().pending.find((item) => item.id === id),
+        update: (id, patch) => useDataStore.getState().updatePending(id, patch),
+        screen: (item) => queue.enqueue(() => analyzeJob(item.job, selectedProfile, resumeText, cfg, cfg.model, undefined, { screenOnly: true })),
+        draft: (item, analysis) => queue.enqueue(async () => {
+          const text = await draftJobGreeting({ job: item.job, analysis, profile: selectedProfile, resumeText, model: cfg.model, customGreetingPrompt: greetingPrompt });
+          return { text, template: text === fallbackApplicantGreeting(item.job, selectedProfile) };
+        }),
+        cancelled: () => batchScreenStop.current || useDataStore.getState().profile !== selectedProfile || useDataStore.getState().resumeText !== resumeText,
+        onProgress: setBatchScreenProgress,
+      });
+      const stopped = result.completed < result.total ? '（已停止，余下岗位未处理）' : '';
+      const summary = `批量处理${stopped}：筛选 ${result.screened}，生成 ${result.drafted}，本地筛选 ${result.local}，模板草稿 ${result.templates}，缺岗位详情 ${result.detailsNeeded}，跳过 ${result.skipped}，失败 ${result.failed}`;
+      addLog(result.failed || result.local || result.templates || result.detailsNeeded ? 'warn' : 'success', summary);
+      message.info(summary, 8);
+    } finally {
+      releaseBatchScreen();
+      batchScreenRunning.current = false;
+      setBatchScreenProgress(null);
+    }
   };
 
   const onApproveAll = () => {
@@ -1095,8 +1141,7 @@ export default function Workbench() {
     }
     const meta: JobMeta = { ...job, url, jobId, interviewMode: detectInterviewMode(job) };
     try {
-      const customGreetingPrompt = useDataStore.getState().greetingPrompt;
-      const analysis = await analyzeJob(meta, profile, data.resumeText, cfg, cfg.model, customGreetingPrompt || undefined);
+      const analysis = await analyzeJob(meta, profile, data.resumeText, cfg, cfg.model, undefined, { screenOnly: true });
       // 入库门槛：reject（硬伤 / 明确冲突）一律跳过；其余档位统一按「最低入队分」放行，
       // 门槛由设置页「硬性智能过滤 → 最低入队分」配置（config.minQueueScore，默认 60，0 = 不限）；
       // 不再写死 60 分底线——推荐岗位分（minScore）只决定「是否推荐」，入队资格由最低入队分决定。
@@ -1115,6 +1160,9 @@ export default function Workbench() {
         );
         return false;
       }
+      analysis.greeting = await draftJobGreeting({
+        job: meta, analysis, profile, resumeText: data.resumeText, model: cfg.model, customGreetingPrompt: data.greetingPrompt,
+      });
       flushLastSkipLog();
       const runId = `task_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6).toString(36)}`;
       const newItem = makePendingItem(meta, analysis, analysis.greeting, runId);
@@ -1850,7 +1898,7 @@ export default function Workbench() {
             break;
           }
           if (isCamoufoxEnvCode(lastCode)) {
-            addLog('error', `隐身采集命中环境异常码 ${lastCode}：${result.message || ''}。请先到「设置 → Camoufox 隐身引擎」扫码登录后再试。`);
+            addLog('error', `隐身采集命中环境异常码 ${lastCode}：${result.message || ''}。${lastCode === 38 ? '请检查隐身引擎登录状态并按提示登录。' : '请检查平台页面和网络环境，按平台提示处理。'}`);
             markCollectRun(runId, baseRun, {
               status: 'failed', stage: 'failed', stageLabel: `环境异常码 ${lastCode}`, error: errMsg,
               progress: Math.round(((qi + 1) / queue.length) * 100),
@@ -3063,6 +3111,11 @@ export default function Workbench() {
                 <span className="wb-ignored-toggle__knob" />
               </span>
             </button>
+            {batchScreenProgress ? (
+              <Button block size="small" onClick={() => { batchScreenStop.current = true; }}>停止筛选 {batchScreenProgress.completed}/{batchScreenProgress.total}</Button>
+            ) : (
+              <Button block size="small" onClick={() => { void onBatchScreen(); }} disabled={collecting} title="按已启用的平台补做已有岗位的筛选和招呼语，不确认或发送">批量筛选和起草</Button>
+            )}
             <div className="wb-filter-toolbar__right">
               <Button size="small" type="primary" icon={<ThunderboltOutlined />} onClick={onOneClickDeliver} disabled={!deliverableCount || running} title={running ? '投递引擎已在运行' : '把队列里已确认的岗位立刻开始投递（与右侧「开始投递」同一引擎开关）'}>一键投递</Button>
               <Button size="small" icon={<CheckOutlined />} onClick={onApproveAll}>批量确认</Button>
